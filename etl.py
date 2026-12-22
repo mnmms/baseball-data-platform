@@ -1,150 +1,137 @@
-"""Retrosheet 시즌 CSV → PostgreSQL 적재 + 품질 검사.
+"""KBO 투구 기록 → PostgreSQL 적재 + 품질 검사.
 
-사용: python etl.py 2024 2025
+사용: python etl.py 2023 2024 2025 2026
 한 시즌은 한 트랜잭션: 기존 시즌 데이터를 지우고 다시 넣으므로 여러 번 돌려도 결과가 같다.
 """
 import io
 import os
 import sys
 import urllib.request
-import zipfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import psycopg
 
 DSN = os.environ.get("DATABASE_URL", "postgresql://baseball:baseball@127.0.0.1:5433/baseball")
 DATA = Path(__file__).with_name("data")
-URL = "https://www.retrosheet.org/downloads/{y}/{y}csvs.zip"
+# 원본이 갱신돼도 결과가 바뀌지 않게 버전을 고정한다
+URL = ("https://huggingface.co/datasets/slothman3878/kbo_playbyplay/resolve/"
+       "e2cd82b064902a4d42de128de6bf9043e62c6d80/v0/kbo_pbp_{y}.parquet")
+ORDER = ["game_pk", "at_bat_number", "pitch_number"]
 
-GAME_COLS = ["gid", "season", "game_date", "gametype", "site", "vis_team", "home_team",
-             "vis_runs", "home_runs", "innings", "attendance", "minutes"]
-PLAY_COLS = ["gid", "seq", "inning", "top_bot", "outs_pre", "outs_post", "bases_pre", "score_v", "score_h",
-             "runs", "batter", "pitcher", "event", "pa", "hr", "k", "walk"]
-
-# 검사 이름 → 실패 건수를 세는 SQL. 0건이면 통과.
+# 검사 이름 → 걸린 건수를 세는 SQL. 0건이면 통과.
 CHECKS = {
-    # 경기 정보 파일의 최종 점수와 플레이 기록을 더한 점수가 다른 경기
-    "final_score_mismatch": """
-        SELECT count(*) FROM games g JOIN (
-            SELECT gid, max(score_v + CASE WHEN top_bot = 0 THEN runs ELSE 0 END) v,
-                        max(score_h + CASE WHEN top_bot = 1 THEN runs ELSE 0 END) h
-            FROM plays GROUP BY gid) p USING (gid)
-        WHERE g.season = %(s)s AND (g.vis_runs <> p.v OR g.home_runs <> p.h)""",
-    # 앞 플레이보다 점수가 줄어든 플레이 (점수는 늘기만 해야 한다)
+    # 정규시즌 경기 수가 144가 아닌 팀
+    "team_games_not_144": """
+        SELECT count(*) FROM (
+            SELECT t.code FROM teams t LEFT JOIN games g
+              ON g.season = %(s)s AND t.code IN (g.away_team, g.home_team)
+            GROUP BY t.code HAVING count(g.game_id) <> 144) x""",
+    # 투구 기록이 하나도 없는 경기
+    "game_without_pitches": """
+        SELECT count(*) FROM games g WHERE season = %(s)s
+          AND NOT EXISTS (SELECT 1 FROM pitches p WHERE p.game_id = g.game_id)""",
+    # 앞 투구보다 점수가 줄어든 투구 (점수는 늘기만 해야 한다)
     "score_decrease": """
         SELECT count(*) FROM (
-            SELECT score_v - lag(score_v) OVER w dv, score_h - lag(score_h) OVER w dh
-            FROM plays JOIN games USING (gid) WHERE season = %(s)s
-            WINDOW w AS (PARTITION BY gid ORDER BY seq)) t
-        WHERE dv < 0 OR dh < 0""",
-    # 아웃 카운트가 0~2가 아닌 상태에서 시작한 플레이
-    "outs_out_of_range": """
-        SELECT count(*) FROM plays JOIN games USING (gid) WHERE season = %(s)s AND outs_pre NOT BETWEEN 0 AND 2""",
-    # 플레이 기록이 하나도 없는 경기
-    "game_without_plays": """
-        SELECT count(*) FROM games g WHERE season = %(s)s AND NOT EXISTS (SELECT 1 FROM plays p WHERE p.gid = g.gid)""",
-    # 정규시즌 경기 수가 162가 아닌 팀 (우천 취소 미편성 등으로 생길 수 있어 경고만)
-    "team_games_not_162": """
-        SELECT count(*) FROM (
-            SELECT t, count(*) n FROM (
-                SELECT vis_team t FROM games WHERE season = %(s)s AND gametype = 'regular'
-                UNION ALL SELECT home_team FROM games WHERE season = %(s)s AND gametype = 'regular') x
-            GROUP BY t) c WHERE n <> 162""",
+            SELECT p.away_score - lag(p.away_score) OVER w da, p.home_score - lag(p.home_score) OVER w dh
+            FROM pitches p JOIN games g USING (game_id) WHERE g.season = %(s)s
+            WINDOW w AS (PARTITION BY game_id ORDER BY at_bat, pitch_no)) x
+        WHERE da < 0 OR dh < 0""",
+    # 궤적이 측정되지 않은 투구
+    "tracking_missing": """
+        SELECT count(*) FROM pitches JOIN games USING (game_id) WHERE season = %(s)s AND tracking = 'missing'""",
+    # 측정값이 물리적으로 말이 안 되는 투구 (구속 계산에서 제외)
+    "tracking_error": """
+        SELECT count(*) FROM pitches JOIN games USING (game_id) WHERE season = %(s)s AND tracking = 'error'""",
 }
 
 
 def extract(season):
-    """시즌 zip을 한 번만 받아 data/에 두고, 경기·플레이 CSV를 읽는다."""
+    """시즌 파일을 한 번만 받아 data/에 두고 읽는다."""
     DATA.mkdir(exist_ok=True)
-    z = DATA / f"{season}csvs.zip"
-    if not z.exists():
-        urllib.request.urlretrieve(URL.format(y=season), z)
-    with zipfile.ZipFile(z) as f:
-        games = pd.read_csv(f.open(f"{season}gameinfo.csv"), low_memory=False)
-        plays = pd.read_csv(f.open(f"{season}plays.csv"), low_memory=False, usecols=[
-            "gid", "inning", "top_bot", "outs_pre", "outs_post", "br1_pre", "br2_pre", "br3_pre", "score_v",
-            "score_h", "runs", "batter", "pitcher", "event", "pa", "hr", "k", "walk"])
-        players = pd.read_csv(f.open(f"{season}allplayers.csv"), usecols=["id", "first", "last"])
-    return games, plays, players.drop_duplicates("id")  # 시즌 중 이적한 선수는 팀마다 한 줄씩 있다
+    f = DATA / f"kbo_pbp_{season}.parquet"
+    if not f.exists():
+        tmp = f.with_suffix(".part")  # 받다가 끊긴 파일을 완성본으로 착각하지 않게 한다
+        urllib.request.urlretrieve(URL.format(y=season), tmp)
+        tmp.replace(f)
+    return pd.read_parquet(f)
 
 
-def transform(games, plays):
-    """원본 열 이름·형식을 테이블에 맞춘다. 원본 순서 = 경기 안의 플레이 순서."""
-    g = pd.DataFrame({
-        "gid": games.gid, "season": games.season,
-        "game_date": pd.to_datetime(games.date.astype(str), format="%Y%m%d").dt.date,
-        "gametype": games.gametype, "site": games.site, "vis_team": games.visteam, "home_team": games.hometeam,
-        "vis_runs": games.vruns, "home_runs": games.hruns,
-        "attendance": pd.to_numeric(games.attendance, errors="coerce"),
-        "minutes": pd.to_numeric(games.timeofgame, errors="coerce"),
-    })
-    g.insert(9, "innings", None)
-    p = plays[plays.event != "NP"].copy()  # NP(no play)는 교체 표시 줄이라 플레이가 아니다
-    p["seq"] = p.groupby("gid").cumcount() + 1
-    p["bases_pre"] = (p.br1_pre.notna() * 1 + p.br2_pre.notna() * 2 + p.br3_pre.notna() * 4)
-    for c in ("pa", "hr", "k", "walk"):
-        p[c] = p[c].fillna(0).astype(int).astype(bool)
-    p = p[p.gid.isin(g.gid)]  # 경기 정보가 없는 플레이는 넣지 않는다 (외래 키)
-    g["innings"] = g.gid.map(p.groupby("gid").inning.max())  # 경기 정보의 innings는 예정 이닝(9)이라 실제 이닝으로 바꾼다
-    return g, p[PLAY_COLS]
+def tracking_status(d):
+    """투구마다 측정 상태를 정한다: ok, missing(궤적 없음), error(말이 안 되는 값)."""
+    # 궤적의 속도(피트/초)를 km/h로 바꿔 기록된 구속과 비교한다
+    v = np.sqrt(d.vx0**2 + d.vy0**2 + d.vz0**2) * 1.09728
+    error = (~d.release_speed_kmh.between(60, 170)     # 구속 0 등
+             | (d.az > 0)                              # 중력을 거슬러 위로 가속하는 공
+             | (d.sz_top <= d.sz_bot)                  # 스트라이크존 위아래가 뒤집힘
+             | ((d.release_speed_kmh - v).abs() > 10))  # 구속과 궤적이 서로 안 맞음
+    return np.select([error, d.plate_x.isna()], ["error", "missing"], "ok")
+
+
+def transform(raw, season):
+    """원본 한 장을 선수·경기·투구로 나눈다."""
+    raw = raw.sort_values(ORDER)
+    players = pd.concat([raw[["pitcher", "pitcher_name"]].set_axis(["id", "name"], axis=1),
+                         raw[["batter", "batter_name"]].set_axis(["id", "name"], axis=1)])
+    players = players.sort_index().drop_duplicates("id", keep="last")
+    last = raw.drop_duplicates("game_pk", keep="last")  # 마지막 줄의 점수가 최종 점수
+    games = pd.DataFrame({
+        "game_id": last.game_pk, "season": season, "game_date": last.game_date,
+        "away_team": last.away_team, "home_team": last.home_team,
+        "away_score": last.post_away_score, "home_score": last.post_home_score, "innings": last.inning})
+    p = raw[raw.pitch_number > 0]  # 0은 공을 던지지 않은 고의사구
+    pitches = pd.DataFrame({
+        "game_id": p.game_pk, "at_bat": p.at_bat_number, "pitch_no": p.pitch_number, "inning": p.inning,
+        "is_top": p.inning_topbot == "top", "pitcher": p.pitcher, "batter": p.batter,
+        "pitch_type": p._naver_pitch_name, "speed_kmh": p.release_speed_kmh, "plate_x": p.plate_x,
+        "plate_z": p.plate_z, "away_score": p.away_score, "home_score": p.home_score,
+        "tracking": tracking_status(p)})
+    return players, games, pitches
 
 
 def copy(cur, table, df):
-    """COPY로 한 번에 넣는다. INSERT를 줄마다 하면 19만 줄에 수 분이 걸린다."""
+    """COPY로 한 번에 넣는다. 한 줄씩 INSERT하면 22만 줄에 오래 걸린다."""
     buf = io.StringIO()
     df.to_csv(buf, index=False, header=False, na_rep="\\N")
-    buf.seek(0)
     with cur.copy(f"COPY {table} ({', '.join(df.columns)}) FROM STDIN WITH (FORMAT csv, NULL '\\N')") as cp:
-        cp.write(buf.read())
-
-
-def check(cur, season):
-    """품질 검사를 돌려 {검사: 실패 건수}를 돌려준다."""
-    out = {}
-    for name, sql in CHECKS.items():
-        cur.execute(sql, {"s": season})
-        out[name] = cur.fetchone()[0]
-    return out
+        cp.write(buf.getvalue())
 
 
 def load(season, conn):
-    games, plays, players = extract(season)
-    games, plays = transform(games, plays)
-    with conn.cursor() as cur:
-        cur.execute("INSERT INTO etl_runs (season) VALUES (%s) RETURNING id", (season,))
-        run = cur.fetchone()[0]
-    conn.commit()  # 실행 기록은 적재가 실패해도 남긴다
+    run = conn.execute("INSERT INTO etl_runs (season) VALUES (%s) RETURNING id", (season,)).fetchone()[0]
+    conn.commit()  # 적재가 실패해도 실행 기록은 남긴다
     try:
+        players, games, pitches = transform(extract(season), season)
         with conn.transaction(), conn.cursor() as cur:
-            cur.executemany("INSERT INTO players VALUES (%s, %s, %s) ON CONFLICT (id) DO UPDATE "
-                            "SET first = EXCLUDED.first, last = EXCLUDED.last",
-                            players[["id", "first", "last"]].astype(object).where(players.notna(), None).values.tolist())
-            cur.execute("DELETE FROM games WHERE season = %s", (season,))  # 플레이는 CASCADE로 같이 지워진다
+            cur.executemany("INSERT INTO players VALUES (%s, %s) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+                            players.values.tolist())
+            cur.execute("DELETE FROM games WHERE season = %s", (season,))  # 투구는 CASCADE로 같이 지워진다
             copy(cur, "games", games)
-            copy(cur, "plays", plays)
-            res = check(cur, season)
+            copy(cur, "pitches", pitches)
+            res = {name: cur.execute(sql, {"s": season}).fetchone()[0] for name, sql in CHECKS.items()}
             for name, n in res.items():
-                cur.execute("INSERT INTO quality_results VALUES (%s, %s, %s, %s)", (run, name, n, n == 0))
-            status = "ok" if all(n == 0 for n in res.values()) else "warn"
-            cur.execute("UPDATE etl_runs SET finished_at = now(), games = %s, plays = %s, status = %s WHERE id = %s",
-                        (len(games), len(plays), status, run))
+                cur.execute("INSERT INTO quality_results VALUES (%s, %s, %s)", (run, name, n))
+            cur.execute("UPDATE etl_runs SET finished_at = now(), games = %s, pitches = %s, status = %s WHERE id = %s",
+                        (len(games), len(pitches), "warn" if any(res.values()) else "ok", run))
+        conn.commit()
     except Exception as e:
+        conn.rollback()
         conn.execute("UPDATE etl_runs SET finished_at = now(), status = 'failed', error = %s WHERE id = %s", (str(e), run))
         conn.commit()
         raise
-    return run, len(games), len(plays), res
+    return len(games), len(pitches), res
 
 
 def main(seasons):
     with psycopg.connect(DSN) as conn:
         conn.execute(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
         conn.commit()
-        for s in seasons:
-            run, ng, npl, res = load(int(s), conn)
-            bad = {k: v for k, v in res.items() if v}
-            print(f"{s}: 경기 {ng:,} · 플레이 {npl:,} 적재 (실행 #{run}) · 품질 검사 {'통과' if not bad else bad}")
+        for s in sorted(map(int, seasons)):  # 오래된 시즌부터 넣어야 개명한 선수가 최근 이름으로 남는다
+            ng, np_, res = load(s, conn)
+            print(f"{s}: 경기 {ng:,} · 투구 {np_:,} 적재 · 품질 검사 { {k: v for k, v in res.items() if v} or '통과'}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:] or ["2025"])
+    main(sys.argv[1:] or ["2023", "2024", "2025", "2026"])

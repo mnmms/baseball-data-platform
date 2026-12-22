@@ -1,73 +1,66 @@
-"""DB가 떠 있고 2024·2025 시즌이 적재된 상태에서 돈다: docker compose up -d && python etl.py 2024 2025 && python winprob.py"""
+"""DB에 2023~2026 시즌이 적재된 상태에서 돈다: docker compose up -d && python etl.py"""
 import pandas as pd
+import psycopg
 import pytest
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import api
 import etl
 
 c = TestClient(api.app)
+GOOD = dict(release_speed_kmh=145.0, vx0=0.0, vy0=-132.0, vz0=0.0, az=-15.0, sz_top=3.4, sz_bot=1.6, plate_x=0.1)
 
 
-def test_transform_bases_seq_and_np():
-    games = pd.DataFrame({"gid": ["G1"], "season": [2025], "date": [20250401], "gametype": ["regular"], "site": ["X"],
-                          "visteam": ["A"], "hometeam": ["B"], "vruns": [1], "hruns": [0], "innings": [9],
-                          "attendance": ["1000"], "timeofgame": ["180"]})
-    plays = pd.DataFrame({"gid": ["G1", "G1", "G1", "G2"], "event": ["S7", "NP", "HR", "K"], "inning": 1, "top_bot": 0,
-                          "outs_pre": 0, "outs_post": 0, "br1_pre": [None, None, "x", None], "br2_pre": None,
-                          "br3_pre": [None, None, "y", None], "score_v": 0, "score_h": 0, "runs": [0, 0, 3, 0],
-                          "batter": "b", "pitcher": "p", "pa": 1, "hr": [0, 0, 1, 0], "k": 0, "walk": 0})
-    g, p = etl.transform(games, plays)
-    assert list(p.event) == ["S7", "HR"]          # NP 줄과 경기 정보 없는 G2는 빠진다
-    assert list(p.seq) == [1, 2]
-    assert list(p.bases_pre) == [0, 5]            # 1루 + 3루 = 1 + 4
-    assert list(g.columns) == etl.GAME_COLS and g.innings[0] == 1  # 예정 이닝(9)이 아니라 플레이 기준 실제 이닝
+@pytest.mark.parametrize("change, want", [
+    ({}, "ok"), ({"release_speed_kmh": 0.0}, "error"), ({"az": 3.0}, "error"), ({"sz_top": 0.3}, "error"),
+    ({"release_speed_kmh": 120.0}, "error"),  # 궤적은 145km/h인데 구속은 120
+    ({k: None for k in ("vx0", "vy0", "vz0", "az", "sz_top", "sz_bot", "plate_x")}, "missing")])
+def test_tracking_status(change, want):
+    d = pd.DataFrame([GOOD | change]).astype(float)
+    assert etl.tracking_status(d)[0] == want
 
 
-def test_quality_checks_recorded():
-    q = {r["season"]: r for r in c.get("/quality").json()}
-    assert q[2025]["status"] == "ok" and set(q[2025]["checks"]) == set(etl.CHECKS)
-    assert q[2024]["checks"]["team_games_not_162"] == 2  # 2024 CLE-HOU 최종전 우천 취소(재편성 없음)
+def test_standings_match_official():
+    s = {t["team"]: t for t in c.get("/standings", params={"season": 2025}).json()}
+    assert (s["KT"]["win"], s["KT"]["draw"], s["KT"]["loss"]) == (71, 5, 68)  # 언론에 보도된 최종 성적
+    assert sum(t["win"] for t in s.values()) == sum(t["loss"] for t in s.values())
 
 
-def test_standings_sum():
-    s = c.get("/standings", params={"season": 2025}).json()
-    assert len(s) == 30 and sum(t["wins"] for t in s) == sum(t["losses"] for t in s)
+def test_quality_recorded():
+    q = {r["season"]: r["checks"] for r in c.get("/quality").json()}
+    assert set(q) == {2023, 2024, 2025, 2026}
+    for checks in q.values():
+        assert checks["team_games_not_144"] == checks["score_decrease"] == checks["game_without_pitches"] == 0
+        assert checks["tracking_error"] > 0
 
 
-def test_winprob_ends_at_result():
-    gid = c.get("/games", params={"date": "2025-09-28"}).json()[0]["gid"]
-    r = c.get(f"/games/{gid}/winprob").json()
-    wps = [p["wp"] for p in r["plays"]]
-    assert all(0 <= w <= 1 for w in wps) and len(r["biggest_swings"]) == 3
-    home_won = r["final"][1] > r["final"][0]
-    assert (wps[-1] > 0.5) == home_won            # 마지막 플레이 직전엔 이기는 쪽으로 기울어 있어야 한다
-    assert "<svg" in c.get(f"/games/{gid}/chart").text
+def test_zero_speed_pitches_flagged():
+    rows = api.query("SELECT tracking FROM pitches WHERE speed_kmh = 0")
+    assert len(rows) == 11 and {r["tracking"] for r in rows} == {"error"}  # 2024-05-04 두산-LG
 
 
-def test_chart_marks_swings():
-    page = c.get("/games/TOR202511010/chart").text  # 2025 월드시리즈 7차전
-    assert page.count('fill="#dc2626"/>') == 3 and "Alejandro Kirk" in page
+def test_pitchers_and_report():
+    r = c.get("/pitchers", params={"team": "두산", "season": 2026}).json()
+    kwak = next(x for x in r if x["pitcher"] == "곽빈" and x["pitch_type"] == "직구")
+    assert 150 < kwak["avg_kmh"] < 157
+    assert "곽빈" in c.get("/report").text
+    assert c.get("/pitchers", params={"team": "없는팀"}).status_code == 404
 
 
-def test_extra_innings_counted():
-    ws7 = c.get("/games", params={"date": "2025-11-01"}).json()[0]  # 2025 월드시리즈 7차전, 11회 연장
-    assert ws7["innings"] == 11
+def test_reload_is_idempotent():
+    count = "SELECT count(*) n FROM pitches"
+    before = api.query(count)
+    with psycopg.connect(etl.DSN) as conn:
+        etl.load(2026, conn)
+    assert api.query(count) == before
 
 
-@pytest.mark.parametrize("bad", ["DELETE FROM games", "SELECT 1; DROP TABLE games", "select pg_sleep(10)",
-                                 "UPDATE plays SET runs = 0"])
-def test_safe_sql_rejects(bad):
-    with pytest.raises(HTTPException):
-        api.safe_sql(bad)
-
-
-def test_ask_runs_read_only(monkeypatch):
-    monkeypatch.setattr(api, "to_sql", lambda q: "```sql\nSELECT home_team, count(*) n FROM games WHERE season = 2025 "
-                                                 "AND gametype = 'regular' GROUP BY 1 ORDER BY 2 DESC;\n```")
-    r = c.post("/ask", json={"question": "2025 홈경기 수"}).json()
-    assert r["rows"][0]["n"] == 81
-    # 거름망을 통과하는 조회라도 관리 테이블은 읽기 전용 계정 권한이 없어 막힌다
-    monkeypatch.setattr(api, "to_sql", lambda q: "SELECT * FROM etl_runs")
-    assert c.post("/ask", json={"question": "x"}).status_code == 400
+def test_failed_load_keeps_data_and_is_recorded(monkeypatch):
+    before = api.query("SELECT count(*) n FROM pitches")
+    monkeypatch.setitem(etl.CHECKS, "broken", "SELECT * FROM no_such_table")  # 적재 뒤 검사에서 실패시킨다
+    with psycopg.connect(etl.DSN) as conn:
+        with pytest.raises(psycopg.Error):
+            etl.load(2026, conn)
+        run = conn.execute("SELECT id, status FROM etl_runs ORDER BY id DESC LIMIT 1").fetchone()
+        conn.execute("DELETE FROM etl_runs WHERE id = %s", (run[0],))
+    assert run[1] == "failed" and api.query("SELECT count(*) n FROM pitches") == before
