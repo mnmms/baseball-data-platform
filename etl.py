@@ -65,7 +65,8 @@ def extract(season):
         plays = pd.read_csv(f.open(f"{season}plays.csv"), low_memory=False, usecols=[
             "gid", "inning", "top_bot", "outs_pre", "outs_post", "br1_pre", "br2_pre", "br3_pre", "score_v",
             "score_h", "runs", "batter", "pitcher", "event", "pa", "hr", "k", "walk"])
-    return games, plays
+        players = pd.read_csv(f.open(f"{season}allplayers.csv"), usecols=["id", "first", "last"])
+    return games, plays, players.drop_duplicates("id")  # 시즌 중 이적한 선수는 팀마다 한 줄씩 있다
 
 
 def transform(games, plays):
@@ -108,13 +109,17 @@ def check(cur, season):
 
 
 def load(season, conn):
-    games, plays = transform(*extract(season))
+    games, plays, players = extract(season)
+    games, plays = transform(games, plays)
     with conn.cursor() as cur:
         cur.execute("INSERT INTO etl_runs (season) VALUES (%s) RETURNING id", (season,))
         run = cur.fetchone()[0]
     conn.commit()  # 실행 기록은 적재가 실패해도 남긴다
     try:
         with conn.transaction(), conn.cursor() as cur:
+            cur.executemany("INSERT INTO players VALUES (%s, %s, %s) ON CONFLICT (id) DO UPDATE "
+                            "SET first = EXCLUDED.first, last = EXCLUDED.last",
+                            players[["id", "first", "last"]].astype(object).where(players.notna(), None).values.tolist())
             cur.execute("DELETE FROM games WHERE season = %s", (season,))  # 플레이는 CASCADE로 같이 지워진다
             copy(cur, "games", games)
             copy(cur, "plays", plays)

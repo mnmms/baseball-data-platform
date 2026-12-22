@@ -2,6 +2,7 @@
 
 실행: uvicorn api:app --reload   →  http://127.0.0.1:8000/docs
 """
+import html
 import os
 import re
 
@@ -53,8 +54,9 @@ def games(date: str, team: str | None = None):
 def game_wp(gid):
     rows = query("""
         SELECT p.seq, p.inning, p.top_bot, p.outs_pre, p.bases_pre, p.score_v, p.score_h, p.runs, p.batter,
-               p.event, p.score_h - p.score_v AS diff, g.vis_team, g.home_team, g.vis_runs, g.home_runs
-        FROM plays p JOIN games g USING (gid) WHERE gid = %s AND p.outs_pre BETWEEN 0 AND 2 ORDER BY seq""", (gid,))
+               p.event, p.score_h - p.score_v AS diff, g.vis_team, g.home_team, g.vis_runs, g.home_runs,
+               coalesce(pl.first || ' ' || pl.last, p.batter) AS batter_name
+        FROM plays p JOIN games g USING (gid) LEFT JOIN players pl ON pl.id = p.batter WHERE gid = %s AND p.outs_pre BETWEEN 0 AND 2 ORDER BY seq""", (gid,))
     if not rows:
         raise HTTPException(404, f"경기 없음: {gid}")
     df = pd.DataFrame(rows)
@@ -69,7 +71,8 @@ def game_wp(gid):
 def game_winprob(gid: str):
     """플레이마다 홈팀 승리 확률과, 확률을 가장 크게 바꾼 플레이 3개."""
     df = game_wp(gid)
-    cols = ["seq", "inning", "top_bot", "outs_pre", "bases_pre", "score_v", "score_h", "batter", "event", "wp", "wpa"]
+    cols = ["seq", "inning", "top_bot", "outs_pre", "bases_pre", "score_v", "score_h", "batter", "batter_name", "event",
+            "wp", "wpa"]
     swings = df.loc[df.wpa.abs().nlargest(3).index, cols]
     return {"gid": gid, "vis_team": df.vis_team[0], "home_team": df.home_team[0],
             "final": [int(df.vis_runs[0]), int(df.home_runs[0])],
@@ -81,19 +84,30 @@ def game_chart(gid: str):
     """승리 확률 흐름 그래프 (SVG 한 장)."""
     df = game_wp(gid)
     w, h, n = 900, 320, len(df)
-    pts = " ".join(f"{i * w / max(n - 1, 1):.1f},{(1 - p) * h:.1f}" for i, p in enumerate(df.wp))
-    ticks = "".join(f'<line x1="{i * w / max(n - 1, 1):.1f}" y1="0" x2="{i * w / max(n - 1, 1):.1f}" y2="{h}" '
-                    f'stroke="#e5e7eb"/><text x="{i * w / max(n - 1, 1) + 3:.1f}" y="{h + 16}" font-size="11" '
-                    f'fill="#6b7280">{inn}회</text>'
+    # 플레이 직전 확률 n개 + 경기 종료 결과(0 또는 1) 1개를 이어 그린다
+    wp = list(df.wp) + [float(df.home_runs[0] > df.vis_runs[0])]
+    xs = [i * w / n for i in range(n + 1)]
+    pts = " ".join(f"{x:.1f},{(1 - p) * h:.1f}" for x, p in zip(xs, wp))
+    ticks = "".join(f'<line x1="{xs[i]:.1f}" y1="0" x2="{xs[i]:.1f}" y2="{h}" stroke="#e5e7eb"/>'
+                    f'<text x="{xs[i] + 3:.1f}" y="{h + 16}" font-size="11" fill="#6b7280">{inn}회</text>'
                     for i, inn in df.groupby("inning").head(1)[["inning"]].itertuples())
+    # 확률을 가장 크게 바꾼 플레이 3개: 그 플레이가 끝난 지점(다음 점)에 표시
+    marks = ""
+    for i in df.wpa.abs().nlargest(3).index:
+        x, y = xs[i + 1], (1 - wp[i + 1]) * h
+        label = f"{df.inning[i]}회{'말' if df.top_bot[i] else '초'} {df.batter_name[i]} {df.wpa[i] * 100:+.0f}%p"
+        marks += (f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="#dc2626"/>'
+                  f'<text x="{x - 8:.1f}" y="{y + (20 if y < h / 2 else -12):.1f}" font-size="12" text-anchor="end" '
+                  f'fill="#dc2626" stroke="#fff" stroke-width="4" paint-order="stroke">{html.escape(label)}</text>')
     v, hm = df.vis_team[0], df.home_team[0]
     return f"""<!doctype html><meta charset="utf-8"><title>{gid} 승리 확률</title>
 <body style="font-family:sans-serif;margin:24px"><h2>{v} {df.vis_runs[0]} : {df.home_runs[0]} {hm} · 홈팀({hm}) 승리 확률</h2>
-<svg width="{w + 40}" height="{h + 30}"><g transform="translate(30,0)">{ticks}
+<svg width="{w + 50}" height="{h + 30}" style="overflow:visible"><g transform="translate(30,0)">{ticks}
 <line x1="0" y1="{h / 2}" x2="{w}" y2="{h / 2}" stroke="#9ca3af" stroke-dasharray="4"/>
 <text x="-28" y="10" font-size="11">100%</text><text x="-24" y="{h / 2 + 4}" font-size="11">50%</text>
 <text x="-18" y="{h}" font-size="11">0%</text>
-<polyline points="{pts}" fill="none" stroke="#4338ca" stroke-width="2"/></g></svg>
+<polyline points="{pts}" fill="none" stroke="#4338ca" stroke-width="2"/>{marks}</g></svg>
+<p style="color:#374151;font-size:13px">빨간 점: 홈팀 승리 확률을 가장 크게 바꾼 플레이 3개 (그 플레이로 바뀐 확률)</p>
 <p style="color:#6b7280;font-size:12px">Data: Retrosheet (www.retrosheet.org)</p></body>"""
 
 
@@ -114,6 +128,7 @@ games(gid, season, game_date, gametype['regular','wildcard','divisionseries','lc
       site, vis_team, home_team, vis_runs, home_runs, innings, attendance, minutes)
 plays(gid, seq, inning, top_bot[0=초 원정 공격,1=말 홈 공격], outs_pre, bases_pre[1루=1,2루=2,3루=4 비트],
       score_v, score_h, runs, batter, pitcher, event, pa, hr, k, walk)
+players(id, first, last)  -- plays.batter·pitcher = players.id
 팀 코드는 Retrosheet 3글자(NYA=양키스, LAN=다저스, BOS=레드삭스 ...). 선수 ID는 'ohtas001' 같은 형식."""
 FORBIDDEN = re.compile(r"\b(insert|update|delete|drop|alter|create|grant|revoke|truncate|copy|call|do|"
                        r"pg_sleep|pg_read|set|reset|vacuum|lock)\b", re.I)

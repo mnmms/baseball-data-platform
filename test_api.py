@@ -46,6 +46,11 @@ def test_winprob_ends_at_result():
     assert "<svg" in c.get(f"/games/{gid}/chart").text
 
 
+def test_chart_marks_swings():
+    page = c.get("/games/TOR202511010/chart").text  # 2025 월드시리즈 7차전
+    assert page.count('fill="#dc2626"/>') == 3 and "Alejandro Kirk" in page
+
+
 def test_extra_innings_counted():
     ws7 = c.get("/games", params={"date": "2025-11-01"}).json()[0]  # 2025 월드시리즈 7차전, 11회 연장
     assert ws7["innings"] == 11

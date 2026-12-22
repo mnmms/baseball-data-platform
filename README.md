@@ -2,6 +2,50 @@
 
 MLB 경기·플레이 기록을 수집해 PostgreSQL에 적재하고, 품질 검사 · 조회 API · 경기 중 승리 확률 모델 · 자연어 질문(Text-to-SQL)을 제공하는 스포츠 데이터 파이프라인.
 
+## 결과 화면
+
+**1. 경기 중 승리 확률 그래프** (`GET /games/{gid}/chart`, 2025 월드시리즈 7차전)
+
+플레이마다 모델이 계산한 홈팀(TOR) 승리 확률이다. 빨간 점은 확률을 가장 크게 바꾼 플레이 3개이고, 모두 실제 승부처와 일치한다. 9회초 동점 홈런, 11회초 결승 홈런, 11회말 경기를 끝낸 병살타다.
+
+![2025 월드시리즈 7차전 승리 확률](docs/winprob_ws7.png)
+
+**2. API 문서와 실행 화면** (`/docs`, FastAPI 자동 생성)
+
+브라우저에서 API를 고르고 Try it out → Execute를 누르면 결과 JSON이 나온다. 아래는 같은 경기의 플레이별 승리 확률(`wp`)과, 확률을 가장 크게 바꾼 플레이(`biggest_swings`) 응답이다.
+
+<img src="docs/api_docs.png" width="49%"> <img src="docs/api_winprob.png" width="49%">
+
+**3. 적재·품질 검사 실행 결과** (`python etl.py 2024 2025`)
+
+```
+2024: 경기 2,473 · 플레이 192,384 적재 (실행 #7) · 품질 검사 {'team_games_not_162': 2}
+2025: 경기 2,478 · 플레이 193,117 적재 (실행 #8) · 품질 검사 통과
+```
+
+2024 경고 2건은 데이터 오류가 아니다. 클리블랜드와 휴스턴의 시즌 최종전이 우천 취소된 실제 결과다(아래 품질 검사 참고).
+
+### 직접 보기
+
+Docker Desktop과 Python 3.12가 필요하다. 아래 순서로 실행한 뒤 브라우저에서 주소를 연다.
+
+```bash
+docker compose up -d
+python -m venv .venv && .venv/Scripts/pip install -r requirements.txt   # macOS·Linux는 .venv/bin/pip
+python etl.py 2024 2025        # 데이터 내려받기·적재·품질 검사 (약 1분)
+python winprob.py              # 승리 확률 모델 학습
+uvicorn api:app                # 서버 실행
+```
+
+| 보고 싶은 것 | 주소 |
+|---|---|
+| API 목록과 직접 실행 | http://127.0.0.1:8000/docs |
+| 승리 확률 그래프 | http://127.0.0.1:8000/games/TOR202511010/chart |
+| 2025 순위 | http://127.0.0.1:8000/standings?season=2025 |
+| 품질 검사 결과 | http://127.0.0.1:8000/quality |
+
+경기 ID(gid)는 `/games?date=2025-10-01`로 날짜별 경기를 조회해 얻는다.
+
 ```
 Retrosheet 시즌 CSV ──▶ etl.py (추출·변환·COPY 적재, 시즌 단위 트랜잭션)
                           │      └▶ 품질 검사 5종 → etl_runs · quality_results
@@ -82,15 +126,10 @@ Retrosheet 시즌 CSV ──▶ etl.py (추출·변환·COPY 적재, 시즌 단�
 
 **인덱스:** 타자 한 명의 시즌 기록 조회가 순차 스캔이면 16.1ms, `plays(batter)` 인덱스를 쓰면 2.6ms다(`EXPLAIN ANALYZE`).
 
-## 실행
+## 테스트
 
 ```bash
-docker compose up -d                       # PostgreSQL 17 (127.0.0.1:5433)
-python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
-python etl.py 2024 2025                    # 수집·적재·품질 검사
-python winprob.py                          # 모델 학습·검증 → model.joblib
-uvicorn api:app --reload                   # http://127.0.0.1:8000/docs
-pytest -q                                  # 10개 테스트 (DB 적재 후)
+pytest -q    # 11개 (DB 적재·모델 학습 뒤)
 ```
 
 `/ask`는 환경 변수 `OPENAI_API_KEY`가 필요하다. 나머지 API는 키 없이 돈다.

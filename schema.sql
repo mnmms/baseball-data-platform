@@ -40,6 +40,13 @@ CREATE TABLE IF NOT EXISTS plays (
 CREATE INDEX IF NOT EXISTS plays_batter  ON plays (batter);
 CREATE INDEX IF NOT EXISTS plays_pitcher ON plays (pitcher);
 
+-- 선수 이름. 여러 시즌에 걸쳐 같은 ID라 시즌마다 덮어쓴다(upsert).
+CREATE TABLE IF NOT EXISTS players (
+    id    text PRIMARY KEY,
+    first text,
+    last  text
+);
+
 -- 파이프라인 실행 기록과 품질 검사 결과. 언제 무엇을 몇 건 넣었고 어떤 검사가 걸렸는지 남긴다.
 CREATE TABLE IF NOT EXISTS etl_runs (
     id          serial PRIMARY KEY,
@@ -65,4 +72,4 @@ DO $$ BEGIN
         CREATE ROLE reader LOGIN PASSWORD 'reader';  -- 로컬 개발용
     END IF;
 END $$;
-GRANT SELECT ON games, plays TO reader;
+GRANT SELECT ON games, plays, players TO reader;
