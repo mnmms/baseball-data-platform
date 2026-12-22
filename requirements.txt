@@ -1,0 +1,8 @@
+psycopg[binary]
+fastapi
+uvicorn
+scikit-learn
+pandas
+openai
+pytest
+httpx
